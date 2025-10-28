@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Upload & Analisis CHART XAUUSD — Metode SNR (Client-side)</title>
+  <style>
+    body{font-family:Inter,system-ui,Arial;margin:18px;background:#0f172a;color:#e6eef8}
+    .card{background:#081029;padding:18px;border-radius:12px;box-shadow:0 6px 20px rgba(2,6,23,.6)}
+    input,button{padding:8px 10px;border-radius:8px;border:1px solid #1f2937;background:#071433;color:#e6eef8}
+    label{display:block;margin:8px 0 4px}
+    canvas{max-width:100%;border-radius:8px;border:1px solid #1f2937}
+    .levels{margin-top:12px}
+    .level{padding:8px;border-radius:8px;background:#071632;margin:6px 0}
+    small{color:#9fb0d6}
+    .row{display:flex;gap:8px;align-items:center}
+    @media(max-width:720px){.row{flex-direction:column;align-items:stretch}}
+  </style>
+  <!-- OpenCV.js CDN (will be loaded async) -->
+  <script async src="https://docs.opencv.org/4.7.0/opencv.js" onload="cvLoaded=true"></script>
+</head>
+<body>
+  <h1>Analisis CHART XAUUSD — Deteksi S/R (SNR) (client-side)</h1>
+  <p class="small">Upload gambar chart (PNG/JPG). Analisis semua diproses di browser — tidak ada upload ke server.</p>
+
+  <div class="card">
+    <div class="row">
+      <div style="flex:1">
+        <label for="file">Pilih file gambar chart</label>
+        <input id="file" type="file" accept="image/*" />
+
+        <label for="topPrice">Harga atas gambar (Top price)</label>
+        <input id="topPrice" type="number" placeholder="contoh: 2250" />
+
+        <label for="bottomPrice">Harga bawah gambar (Bottom price)</label>
+        <input id="bottomPrice" type="number" placeholder="contoh: 2200" />
+
+        <label for="currentPrice">Harga saat ini (opsional, untuk klasifikasi S/R)</label>
+        <input id="currentPrice" type="number" placeholder="contoh: 2236" />
+
+        <div style="margin-top:10px" class="row">
+          <button id="analyzeBtn">Analisis SNR</button>
+          <button id="clearBtn">Clear</button>
+        </div>
+
+        <div style="margin-top:8px;color:#9fb0d6;font-size:13px">Tips: Masukkan Top/Bottom price sesuai skala y-axis pada gambar agar deteksi level dapat dikonversi ke harga nyata.</div>
+      </div>
+      <div style="width:420px;text-align:center">
+        <canvas id="canvas" width="800" height="500"></canvas>
+        <div style="margin-top:6px;color:#9fb0d6;font-size:12px">Preview hasil analisis ditampilkan di atas.</div>
+      </div>
+    </div>
+
+    <div class="levels" id="levelsContainer"></div>
+  </div>
+
+  <script>
+    let cvLoaded = false;
+    const fileInput = document.getElementById('file');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const analyzeBtn = document.getElementById('analyzeBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const levelsContainer = document.getElementById('levelsContainer');
+
+    let loadedImage = null;
+
+    fileInput.addEventListener('change', (e)=>{
+      const f = e.target.files[0];
+      if(!f) return;
+      const url = URL.createObjectURL(f);
+      const img = new Image();
+      img.onload = ()=>{
+        // fit to canvas
+        const ratio = img.width / img.height;
+        const maxW = 800, maxH = 500;
+        let w = img.width, h = img.height;
+        if(w>maxW){w = maxW; h = Math.round(w/ratio)}
+        if(h>maxH){h = maxH; w = Math.round(h*ratio)}
+        canvas.width = w; canvas.height = h;
+        ctx.drawImage(img,0,0,w,h);
+        loadedImage = img;
+      }
+      img.src = url;
+    });
+
+    clearBtn.addEventListener('click', ()=>{
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      levelsContainer.innerHTML='';
+      fileInput.value='';
+      loadedImage=null;
+    });
+
+    analyzeBtn.addEventListener('click', async ()=>{
+      if(!loadedImage){alert('Silakan upload gambar chart terlebih dahulu.');return}
+      if(!cvLoaded){alert('OpenCV belum siap. Tunggu sebentar lalu tekan lagi.');return}
+
+      levelsContainer.innerHTML = '<div style="color:#9fb0d6">Processing image — please wait...</div>';
+      await new Promise(r=>setTimeout(r,50));
+      try{
+        const src = cv.imread(canvas);
+        const gray = new cv.Mat();
+        cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+        // blur to reduce noise
+        const k = new cv.Size(5,5);
+        cv.GaussianBlur(gray, gray, k, 0);
+        // edge detection
+        const edges = new cv.Mat();
+        cv.Canny(gray, edges, 50, 150);
+        // Hough lines (probabilistic)
+        const lines = new cv.Mat();
+        // Note: parameters may need tuning depending on chart style
+        cv.HoughLinesP(edges, lines, 1, Math.PI/180, 80, 50, 10);
+
+        // collect nearly-horizontal lines
+        const horizontals = [];
+        for(let i=0;i<lines.rows;i++){
+          const l = lines.intPtr(i);
+          const x1 = l[0], y1 = l[1], x2 = l[2], y2 = l[3];
+          const dx = x2-x1, dy = y2-y1;
+          if(Math.abs(dx) < 6) continue;
+          const slope = dy/dx;
+          if(Math.abs(slope) < 0.25){
+            const y = Math.round((y1+y2)/2);
+            horizontals.push(y);
+          }
+        }
+
+        // fallback: if no horizontals found, try to find horizontal ridges by summing rows
+        if(horizontals.length===0){
+          const rowSums = [];
+          for(let r=0;r<src.rows;r++){
+            let sum=0;
+            for(let c=0;c<src.cols;c+=3){
+              const px = src.ucharPtr(r,c);
+              sum += (px[0]+px[1]+px[2]);
+            }
+            rowSums.push(sum);
+          }
+          // find peaks in rowSums where value is relatively high
+          const maxVal = Math.max(...rowSums);
+          for(let r=2;r<rowSums.length-2;r++){
+            if(rowSums[r] > maxVal*0.55 && rowSums[r] > rowSums[r-1] && rowSums[r] > rowSums[r+1]) horizontals.push(r);
+          }
+        }
+
+        // cluster horizontals by proximity (10 px)
+        horizontals.sort((a,b)=>a-b);
+        const clusters = [];
+        const tol = Math.max(6, Math.round(src.rows*0.006)*2 + 4); // adaptive tol
+        for(const y of horizontals){
+          if(clusters.length===0) clusters.push([y]);
+          else{
+            const last = clusters[clusters.length-1];
+            if(Math.abs(y - (last.reduce((s,v)=>s+v,0)/last.length)) <= tol) last.push(y);
+            else clusters.push([y]);
+          }
+        }
+
+        const levels = clusters.map(c=>Math.round(c.reduce((s,v)=>s+v,0)/c.length));
+
+        // draw result
+        ctx.drawImage(loadedImage,0,0,canvas.width,canvas.height);
+        ctx.lineWidth = 2;
+        ctx.font = '12px monospace';
+        ctx.strokeStyle = '#ffcc00';
+        ctx.fillStyle = '#ffcc00';
+
+        // convert pixel Y -> price if top/bottom provided
+        const topPrice = parseFloat(document.getElementById('topPrice').value) || null;
+        const bottomPrice = parseFloat(document.getElementById('bottomPrice').value) || null;
+        const currentPrice = parseFloat(document.getElementById('currentPrice').value) || null;
+
+        function yToPrice(y){
+          if(topPrice===null || bottomPrice===null) return null;
+          // y=0 -> topPrice, y=canvas.height -> bottomPrice
+          const price = topPrice - (y / canvas.height) * (topPrice - bottomPrice);
+          return price;
+        }
+
+        // show levels list
+        levelsContainer.innerHTML = '';
+        if(levels.length===0){ levelsContainer.innerHTML = '<div style="color:#fca5a5">Tidak menemukan level horizontal. Coba crop chart lebih rapih atau ubah kontras.</div>' }
+        levels.forEach((y,idx)=>{
+          // draw line
+          ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); ctx.stroke();
+          // marker
+          const price = yToPrice(y);
+          const cls = (price!==null && currentPrice!==null) ? (price < currentPrice ? 'Support (S)' : 'Resistance (R)') : 'Level (S/R)';
+          ctx.fillText((price!==null?price.toFixed(2):'—') + '  •  ' + cls, 6, Math.max(12,y-6));
+
+          const el = document.createElement('div'); el.className='level';
+          el.innerHTML = `<strong>Level ${idx+1}</strong> — y: ${y}px <br><small>Harga: ${price!==null?price.toFixed(5):'—'}  ·  Klasifikasi: ${cls}</small>`;
+          levelsContainer.appendChild(el);
+        });
+
+        // cleanup
+        src.delete(); gray.delete(); edges.delete(); lines.delete();
+
+      }catch(err){
+        console.error(err); levelsContainer.innerHTML = `<div style="color:#fca5a5">Error saat analisis: ${err.message}</div>`;
+      }
+    });
+  </script>
+</body>
+</html>
